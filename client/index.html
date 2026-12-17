@@ -6,7 +6,7 @@
   <title>ResolveDesk — Support Workspace</title>
   <meta
     name="description"
-    content="ResolveDesk customer support ticketing workspace for managing requests, priorities, and message threads."
+    content="ResolveDesk customer support ticketing workspace for managing requests, priorities, threads, notifications, and analytics."
   />
   <link
     rel="icon"
@@ -35,6 +35,9 @@
       <div class="topbar-actions">
         <span id="health-pill" class="pill pill-neutral">Checking API...</span>
         <div id="session-controls" class="session-controls hidden">
+          <button id="notif-toggle-btn" type="button" class="btn btn-pill-secondary btn-sm">
+            Notifications <span id="notif-unread-count" class="tab-count">0</span>
+          </button>
           <span id="user-pill" class="pill pill-purple"></span>
           <button id="logout-btn" type="button" class="btn btn-pill-secondary">Log out</button>
         </div>
@@ -93,6 +96,20 @@
       </section>
 
       <section id="app-view" class="hidden">
+        <section id="notifications-panel" class="panel hidden" style="margin-bottom: 16px;">
+          <div class="panel-head-inline">
+            <div>
+              <h2>Notifications</h2>
+              <p>Recent updates on ticket status changes, assignments, and replies.</p>
+            </div>
+            <button id="mark-all-read-btn" type="button" class="btn btn-pill-secondary btn-sm">
+              Mark all read
+            </button>
+          </div>
+          <div id="notifications-list" class="messages-list"></div>
+          <p id="notifications-error" class="error-text" role="alert"></p>
+        </section>
+
         <div class="filter-bar" role="tablist" aria-label="Ticket status filter">
           <button type="button" class="tab-pill active" data-filter="ALL">
             All tickets <span id="count-all" class="tab-count">0</span>
@@ -100,11 +117,20 @@
           <button type="button" class="tab-pill" data-filter="New">
             New <span id="count-new" class="tab-count">0</span>
           </button>
+          <button type="button" class="tab-pill" data-filter="Open">
+            Open <span id="count-open" class="tab-count">0</span>
+          </button>
           <button type="button" class="tab-pill" data-filter="In Progress">
             In progress <span id="count-progress" class="tab-count">0</span>
           </button>
+          <button type="button" class="tab-pill" data-filter="Awaiting Customer">
+            Awaiting customer <span id="count-awaiting" class="tab-count">0</span>
+          </button>
           <button type="button" class="tab-pill" data-filter="Resolved">
             Resolved <span id="count-resolved" class="tab-count">0</span>
+          </button>
+          <button type="button" class="tab-pill" data-filter="Closed">
+            Closed <span id="count-closed" class="tab-count">0</span>
           </button>
         </div>
 
@@ -157,8 +183,38 @@
               <div class="panel-head">
                 <h2 id="thread-title">Ticket Thread</h2>
                 <p id="thread-description"></p>
+                <p id="thread-meta" class="app-subtitle"></p>
               </div>
 
+              <div id="staff-controls" class="stack-form hidden" style="margin-bottom: 16px;">
+                <div class="field">
+                  <label for="thread-status-select">Status</label>
+                  <select id="thread-status-select">
+                    <option value="New">New</option>
+                    <option value="Open">Open</option>
+                    <option value="In Progress">In Progress</option>
+                    <option value="Awaiting Customer">Awaiting Customer</option>
+                    <option value="Resolved">Resolved</option>
+                    <option value="Closed">Closed</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="thread-priority-select">Priority</label>
+                  <select id="thread-priority-select">
+                    <option value="Low">Low</option>
+                    <option value="Medium">Medium</option>
+                    <option value="High">High</option>
+                    <option value="Urgent">Urgent</option>
+                  </select>
+                </div>
+                <div class="form-actions">
+                  <button id="save-ticket-meta-btn" type="button" class="btn btn-pill-secondary btn-sm">
+                    Update ticket
+                  </button>
+                </div>
+              </div>
+
+              <h3>Public Conversation</h3>
               <div id="messages-list" class="messages-list"></div>
 
               <form id="message-form" class="stack-form">
@@ -175,6 +231,31 @@
                   <button type="submit" class="btn btn-pill-primary btn-sm">Send reply</button>
                 </div>
               </form>
+
+              <div id="internal-notes-section" class="hidden" style="margin-top: 20px;">
+                <h3>Internal Agent Notes (Staff Only)</h3>
+                <div id="notes-list" class="messages-list"></div>
+                <form id="note-form" class="stack-form">
+                  <div class="field">
+                    <label for="note-content">Add internal note</label>
+                    <input
+                      id="note-content"
+                      type="text"
+                      required
+                      placeholder="Internal troubleshooting note..."
+                    />
+                  </div>
+                  <div class="form-actions">
+                    <button type="submit" class="btn btn-pill-secondary btn-sm">Add note</button>
+                  </div>
+                </form>
+              </div>
+
+              <div style="margin-top: 20px;">
+                <h3>Activity Trail</h3>
+                <div id="activity-list" class="messages-list"></div>
+              </div>
+
               <p id="thread-error" class="error-text" role="alert"></p>
             </section>
           </div>
@@ -183,17 +264,87 @@
             <div class="panel-head-inline">
               <div>
                 <h2>Tickets</h2>
-                <p>Select a ticket card to view its conversation.</p>
+                <p>Search by subject or reference (e.g. RD-00001) and open a thread.</p>
               </div>
               <button id="refresh-btn" type="button" class="btn btn-pill-secondary btn-sm">
                 Refresh
               </button>
             </div>
 
+            <div class="field" style="margin-bottom: 12px;">
+              <label for="ticket-search">Search tickets</label>
+              <input
+                id="ticket-search"
+                type="search"
+                placeholder="Search subject or RD-00001..."
+              />
+            </div>
+
             <div id="tickets-grid" class="tickets-grid"></div>
             <p id="tickets-error" class="error-text" role="alert"></p>
           </section>
         </div>
+
+        <section id="admin-panel" class="panel hidden" style="margin-top: 16px;">
+          <div class="panel-head-inline">
+            <div>
+              <h2>Admin Operations &amp; Analytics</h2>
+              <p>Manage users/agents, categories, bulk ticket status, and live SQL metrics.</p>
+            </div>
+            <button id="refresh-admin-btn" type="button" class="btn btn-pill-secondary btn-sm">
+              Refresh admin data
+            </button>
+          </div>
+
+          <div id="admin-analytics-box" class="messages-list" style="margin-bottom: 16px;"></div>
+
+          <form id="create-user-form" class="stack-form" style="margin-bottom: 16px;">
+            <h3>Create Staff / User Account</h3>
+            <div class="field">
+              <label for="admin-user-name">Full name</label>
+              <input id="admin-user-name" type="text" required placeholder="Alex Agent" />
+            </div>
+            <div class="field">
+              <label for="admin-user-email">Email</label>
+              <input id="admin-user-email" type="email" required placeholder="alex@resolvedesk.local" />
+            </div>
+            <div class="field">
+              <label for="admin-user-password">Password (min 8 chars)</label>
+              <input id="admin-user-password" type="password" required minlength="8" value="Password123" />
+            </div>
+            <div class="field">
+              <label for="admin-user-role">Role</label>
+              <select id="admin-user-role">
+                <option value="agent" selected>Agent</option>
+                <option value="customer">Customer</option>
+                <option value="admin">Admin</option>
+              </select>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-pill-primary btn-sm">Create user</button>
+            </div>
+          </form>
+
+          <div id="admin-users-list" class="messages-list" style="margin-bottom: 16px;"></div>
+
+          <form id="create-category-form" class="stack-form" style="margin-bottom: 16px;">
+            <h3>Add Ticket Category</h3>
+            <div class="field">
+              <label for="admin-cat-name">Category name</label>
+              <input id="admin-cat-name" type="text" required placeholder="Security & Compliance" />
+            </div>
+            <div class="field">
+              <label for="admin-cat-desc">Description</label>
+              <input id="admin-cat-desc" type="text" placeholder="Optional description" />
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-pill-secondary btn-sm">Create category</button>
+            </div>
+          </form>
+
+          <div id="admin-categories-list" class="messages-list"></div>
+          <p id="admin-error" class="error-text" role="alert"></p>
+        </section>
       </section>
     </main>
   </div>
