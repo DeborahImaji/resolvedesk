@@ -2,6 +2,14 @@ import express from 'express';
 import pool from '../db/pool.js';
 import requireAuth from '../middleware/auth.js';
 import authorize from '../middleware/authorize.js';
+import {
+  formatNextTicketNumber,
+  isValidStatusTransition,
+} from '../rules/ticketRules.js';
+import {
+  logActivity,
+  createNotification,
+} from '../rules/auditLogger.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -41,11 +49,6 @@ function normalizeStatus(raw) {
   return STATUS_MAP[key] || null;
 }
 
-function generateTicketNumber() {
-  const rand = Math.floor(100000 + Math.random() * 900000);
-  return `TKT-${rand}`;
-}
-
 const TICKET_SELECT = `
   SELECT
     t.id,
@@ -72,6 +75,7 @@ const TICKET_SELECT = `
 
 // POST /api/tickets - Create a ticket
 router.post('/', async (req, res) => {
+  const client = await pool.connect();
   try {
     const body = req.body || {};
     const subject = String(body.subject ?? '').trim();
@@ -100,35 +104,57 @@ router.post('/', async (req, res) => {
       if (!categoryId) {
         return res.status(400).json({ error: 'Invalid category_id.' });
       }
-      const catCheck = await pool.query('SELECT id FROM categories WHERE id = $1', [categoryId]);
+      const catCheck = await client.query(
+        'SELECT id FROM categories WHERE id = $1 AND is_active = TRUE',
+        [categoryId]
+      );
       if (catCheck.rows.length === 0) {
-        return res.status(400).json({ error: 'Category not found.' });
+        return res.status(400).json({ error: 'Category not found or inactive.' });
       }
     } else {
-      const defaultCat = await pool.query('SELECT id FROM categories ORDER BY id ASC LIMIT 1');
+      const defaultCat = await client.query(
+        'SELECT id FROM categories WHERE is_active = TRUE ORDER BY id ASC LIMIT 1'
+      );
       categoryId = defaultCat.rows[0]?.id ?? null;
       if (!categoryId) {
-        return res.status(400).json({ error: 'No ticket category available.' });
+        return res.status(400).json({ error: 'No active ticket category available.' });
       }
     }
 
-    const ticketNumber = generateTicketNumber();
+    await client.query('BEGIN');
 
-    const insertResult = await pool.query(
+    const ticketNumber = await formatNextTicketNumber(client);
+
+    const insertResult = await client.query(
       `INSERT INTO tickets (ticket_number, subject, description, status, priority, category_id, customer_id, last_activity_at)
        VALUES ($1, $2, $3, 'New', $4, $5, $6, NOW())
-       RETURNING id`,
+       RETURNING id, ticket_number`,
       [ticketNumber, subject, description, priority, categoryId, req.user.id]
     );
 
-    const created = await pool.query(`${TICKET_SELECT} WHERE t.id = $1`, [insertResult.rows[0].id]);
+    const newTicketId = insertResult.rows[0].id;
+    const createdTicketNumber = insertResult.rows[0].ticket_number;
+
+    await logActivity(client, {
+      ticketId: newTicketId,
+      actorId: req.user.id,
+      action: 'ticket_created',
+      details: { ticket_number: createdTicketNumber, status: 'New', priority },
+    });
+
+    await client.query('COMMIT');
+
+    const created = await pool.query(`${TICKET_SELECT} WHERE t.id = $1`, [newTicketId]);
     return res.status(201).json({ ticket: created.rows[0] });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
     return res.status(500).json({ error: 'Failed to create ticket.' });
+  } finally {
+    client.release();
   }
 });
 
-// GET /api/tickets - List tickets (scoped by role + optional filters)
+// GET /api/tickets - List tickets (scoped by role + optional search/filters)
 router.get('/', async (req, res) => {
   try {
     const conditions = [];
@@ -165,6 +191,13 @@ router.get('/', async (req, res) => {
       }
       conditions.push(`t.category_id = $${idx++}`);
       values.push(categoryId);
+    }
+
+    if (req.query.search && String(req.query.search).trim() !== '') {
+      const term = `%${String(req.query.search).trim()}%`;
+      conditions.push(`(t.subject ILIKE $${idx} OR t.ticket_number ILIKE $${idx})`);
+      values.push(term);
+      idx++;
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -210,14 +243,20 @@ router.get('/:id', async (req, res) => {
 
 // PATCH /api/tickets/:id - Update status, priority, or assigned agent (agent/admin)
 router.patch('/:id', authorize('agent', 'admin'), async (req, res) => {
+  const client = await pool.connect();
   try {
     const ticketId = parsePositiveInt(req.params.id);
     if (!ticketId) {
       return res.status(400).json({ error: 'Invalid ticket ID.' });
     }
 
-    const existing = await pool.query('SELECT id FROM tickets WHERE id = $1', [ticketId]);
-    if (existing.rows.length === 0) {
+    const existingRes = await client.query(
+      `SELECT id, ticket_number, status, priority, customer_id, agent_id
+       FROM tickets WHERE id = $1`,
+      [ticketId]
+    );
+    const existing = existingRes.rows[0];
+    if (!existing) {
       return res.status(404).json({ error: 'Ticket not found.' });
     }
 
@@ -225,48 +264,64 @@ router.patch('/:id', authorize('agent', 'admin'), async (req, res) => {
     const values = [];
     let idx = 1;
 
+    let nextStatus = null;
     if (req.body.status !== undefined) {
-      const status = normalizeStatus(req.body.status);
-      if (!status) {
+      nextStatus = normalizeStatus(req.body.status);
+      if (!nextStatus) {
         return res.status(400).json({ error: 'Invalid status value.' });
       }
+      if (!isValidStatusTransition(existing.status, nextStatus)) {
+        return res.status(400).json({
+          error: `Cannot transition ticket from "${existing.status}" to "${nextStatus}".`,
+        });
+      }
       updates.push(`status = $${idx++}`);
-      values.push(status);
+      values.push(nextStatus);
 
-      if (status === 'Resolved') {
+      if (nextStatus === 'Resolved') {
         updates.push(`resolved_at = COALESCE(resolved_at, NOW())`);
-      } else {
+      } else if (existing.status === 'Resolved' && nextStatus !== 'Closed') {
         updates.push(`resolved_at = NULL`);
       }
     }
 
+    let nextPriority = null;
     if (req.body.priority !== undefined) {
-      const priority = normalizePriority(req.body.priority);
-      if (!priority) {
+      nextPriority = normalizePriority(req.body.priority);
+      if (!nextPriority) {
         return res.status(400).json({ error: 'Invalid priority value.' });
       }
       updates.push(`priority = $${idx++}`);
-      values.push(priority);
+      values.push(nextPriority);
     }
 
     const rawAgent = req.body.agent_id ?? req.body.agentId ?? req.body.assigned_to ?? req.body.assignedTo;
+    let nextAgentId = existing.agent_id;
+    let agentFieldChanged = false;
+
     if (rawAgent !== undefined) {
+      agentFieldChanged = true;
       if (rawAgent === null || rawAgent === '') {
+        nextAgentId = null;
         updates.push(`agent_id = NULL`);
       } else {
-        const agentId = parsePositiveInt(rawAgent);
-        if (!agentId) {
+        const parsedAgentId = parsePositiveInt(rawAgent);
+        if (!parsedAgentId) {
           return res.status(400).json({ error: 'Invalid agent_id user ID.' });
         }
-        const userCheck = await pool.query(
-          `SELECT id FROM users WHERE id = $1 AND role IN ('agent', 'admin')`,
-          [agentId]
+        const userCheck = await client.query(
+          `SELECT id, is_active FROM users WHERE id = $1 AND role IN ('agent', 'admin')`,
+          [parsedAgentId]
         );
         if (userCheck.rows.length === 0) {
-          return res.status(400).json({ error: 'Assignee must be an active agent or admin.' });
+          return res.status(400).json({ error: 'Assignee must be an agent or admin.' });
         }
+        if (!userCheck.rows[0].is_active) {
+          return res.status(400).json({ error: 'Cannot assign ticket to an inactive agent.' });
+        }
+        nextAgentId = parsedAgentId;
         updates.push(`agent_id = $${idx++}`);
-        values.push(agentId);
+        values.push(parsedAgentId);
       }
     }
 
@@ -274,18 +329,75 @@ router.patch('/:id', authorize('agent', 'admin'), async (req, res) => {
       return res.status(400).json({ error: 'No valid ticket fields provided.' });
     }
 
+    await client.query('BEGIN');
+
     updates.push(`last_activity_at = NOW()`);
     values.push(ticketId);
 
-    await pool.query(
+    await client.query(
       `UPDATE tickets SET ${updates.join(', ')} WHERE id = $${idx}`,
       values
     );
 
+    if (nextStatus && nextStatus !== existing.status) {
+      const action =
+        nextStatus === 'Resolved'
+          ? 'ticket_resolved'
+          : nextStatus === 'Closed'
+            ? 'ticket_closed'
+            : existing.status === 'Closed' || existing.status === 'Resolved'
+              ? 'ticket_reopened'
+              : 'status_changed';
+
+      await logActivity(client, {
+        ticketId,
+        actorId: req.user.id,
+        action,
+        details: { from: existing.status, to: nextStatus },
+      });
+
+      await createNotification(client, {
+        userId: existing.customer_id,
+        ticketId,
+        content: `Ticket ${existing.ticket_number} status updated to "${nextStatus}".`,
+      });
+    }
+
+    if (nextPriority && nextPriority !== existing.priority) {
+      await logActivity(client, {
+        ticketId,
+        actorId: req.user.id,
+        action: 'priority_changed',
+        details: { from: existing.priority, to: nextPriority },
+      });
+    }
+
+    if (agentFieldChanged && nextAgentId !== existing.agent_id) {
+      await logActivity(client, {
+        ticketId,
+        actorId: req.user.id,
+        action: existing.agent_id ? 'ticket_reassigned' : 'ticket_assigned',
+        details: { from_agent_id: existing.agent_id, to_agent_id: nextAgentId },
+      });
+
+      if (nextAgentId && nextAgentId !== req.user.id) {
+        await createNotification(client, {
+          userId: nextAgentId,
+          ticketId,
+          content: `Ticket ${existing.ticket_number} has been assigned to you.`,
+        });
+      }
+    }
+
+    await client.query('COMMIT');
+
     const updated = await pool.query(`${TICKET_SELECT} WHERE t.id = $1`, [ticketId]);
     return res.status(200).json({ ticket: updated.rows[0] });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
     return res.status(500).json({ error: 'Failed to update ticket.' });
+  } finally {
+    client.release();
   }
 });
 
