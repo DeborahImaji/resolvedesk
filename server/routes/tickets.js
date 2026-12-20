@@ -242,6 +242,94 @@ router.get('/:id', async (req, res) => {
 });
 
 // PATCH /api/tickets/:id - Update status, priority, or assigned agent (agent/admin)
+router.post('/:id/reopen', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const ticketId = parsePositiveInt(req.params.id);
+    if (!ticketId) {
+      return res.status(400).json({ error: "Invalid ticket ID." });
+    }
+
+    const existingRes = await client.query(
+      `SELECT id, ticket_number, status, customer_id, agent_id
+       FROM tickets WHERE id = $1`,
+      [ticketId]
+    );
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      return res.status(404).json({ error: "Ticket not found." });
+    }
+
+    const isOwner = existing.customer_id === req.user.id;
+    const isAdmin = req.user.role === "admin";
+    const isAgent = req.user.role === "agent";
+
+    if (req.user.role === "customer" && !isOwner) {
+      return res.status(403).json({ error: "Forbidden." });
+    }
+
+    if (existing.status === "Closed" && !isAdmin) {
+      return res.status(403).json({
+        error: "Only an administrator can reopen a closed ticket.",
+      });
+    }
+
+    if (existing.status !== "Resolved" && existing.status !== "Closed") {
+      return res.status(400).json({
+        error: `Cannot reopen a ticket with status "${existing.status}".`,
+      });
+    }
+
+    if (!isValidStatusTransition(existing.status, "Open")) {
+      return res.status(400).json({
+        error: `Cannot transition ticket from "${existing.status}" to "Open".`,
+      });
+    }
+
+    await client.query("BEGIN");
+
+    const updatedRes = await client.query(
+      `UPDATE tickets
+       SET status = 'Open', resolved_at = NULL, last_activity_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [ticketId]
+    );
+
+    await logActivity(client, {
+      ticketId,
+      actorId: req.user.id,
+      action: "ticket_reopened",
+      details: { from: existing.status, to: "Open" },
+    });
+
+    if (existing.agent_id && existing.agent_id !== req.user.id) {
+      await createNotification(client, {
+        userId: existing.agent_id,
+        ticketId,
+        content: `Ticket ${existing.ticket_number} was reopened by ${req.user.role}.`,
+      });
+    }
+
+    if (existing.customer_id !== req.user.id) {
+      await createNotification(client, {
+        userId: existing.customer_id,
+        ticketId,
+        content: `Ticket ${existing.ticket_number} was reopened.`,
+      });
+    }
+
+    await client.query("COMMIT");
+    return res.json({ ticket: updatedRes.rows[0] });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("POST /api/tickets/:id/reopen error:", err);
+    return res.status(500).json({ error: "Failed to reopen ticket." });
+  } finally {
+    client.release();
+  }
+});
+
 router.patch('/:id', authorize('agent', 'admin'), async (req, res) => {
   const client = await pool.connect();
   try {
